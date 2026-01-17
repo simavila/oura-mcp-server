@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Setup script for Oura MCP Server."""
+"""Setup script for Oura MCP Server.
+
+Supports both Personal Access Token (PAT) and OAuth 2.0 authentication.
+"""
 
 import os
 import sys
@@ -7,6 +10,10 @@ import subprocess
 import shutil
 import json
 from pathlib import Path
+
+# Add src to path for imports
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
+
 
 def install_dependencies():
     """Install required dependencies."""
@@ -19,37 +26,135 @@ def install_dependencies():
         return False
     return True
 
-def check_oura_token():
-    """Check if Oura API token is configured."""
+
+def check_auth_configuration():
+    """Check if any authentication method is configured.
+    
+    Returns:
+        Tuple of (auth_method, is_configured) where auth_method is 
+        'oauth', 'pat', or None.
+    """
     from dotenv import load_dotenv
     load_dotenv()
     
+    # Check for OAuth credentials
+    client_id = os.getenv("OURA_CLIENT_ID")
+    client_secret = os.getenv("OURA_CLIENT_SECRET")
+    
+    if client_id and client_secret:
+        print("✅ OAuth credentials found (OURA_CLIENT_ID, OURA_CLIENT_SECRET)")
+        return ("oauth", True)
+    
+    # Check for Personal Access Token
     token = os.getenv("OURA_API_TOKEN")
-    if not token:
-        print("❌ OURA_API_TOKEN not found in .env file")
-        print("   Please add your Oura API token to the .env file:")
-        print("   OURA_API_TOKEN=your_token_here")
+    if token:
+        print("✅ Personal Access Token found (OURA_API_TOKEN)")
+        return ("pat", True)
+    
+    print("❌ No authentication configured")
+    print("   Please configure one of the following in your .env file:")
+    print("")
+    print("   Option 1 - Personal Access Token (simpler):")
+    print("     OURA_API_TOKEN=your_token_here")
+    print("     Get your token from: https://cloud.ouraring.com/personal-access-tokens")
+    print("")
+    print("   Option 2 - OAuth 2.0 (recommended for production):")
+    print("     OURA_CLIENT_ID=your_client_id")
+    print("     OURA_CLIENT_SECRET=your_client_secret")
+    print("     Register at: https://cloud.ouraring.com/oauth/applications")
+    
+    return (None, False)
+
+
+def check_oura_token():
+    """Check if Oura API token is configured (legacy function for compatibility)."""
+    auth_method, is_configured = check_auth_configuration()
+    return is_configured
+
+
+def setup_oauth():
+    """Interactive OAuth setup flow."""
+    from oura_mcp.oauth_manager import OAuthManager, OAuthTokenError
+    
+    oauth = OAuthManager()
+    
+    if not oauth.is_configured:
+        print("❌ OAuth not configured. Please set OURA_CLIENT_ID and OURA_CLIENT_SECRET.")
         return False
     
-    print("✅ Oura API token found")
-    return True
+    if oauth.is_authorized():
+        print("✅ OAuth already authorized")
+        return True
+    
+    print("\n🔐 Starting OAuth Authorization Flow...")
+    print("=" * 50)
+    
+    try:
+        auth_url = oauth.get_authorization_url()
+        print(f"\n📋 Please open this URL in your browser:\n")
+        print(f"   {auth_url}\n")
+        print("After authorizing, you'll be redirected to a callback URL.")
+        print("Copy the FULL callback URL (including the ?code=... part)\n")
+        
+        callback_url = input("Paste the callback URL here: ").strip()
+        
+        if not callback_url:
+            print("❌ No callback URL provided")
+            return False
+        
+        code, state = oauth.extract_code_from_url(callback_url)
+        tokens = oauth.exchange_code_for_tokens(code, state)
+        
+        print("\n✅ OAuth authorization successful!")
+        print(f"   Access token obtained (expires in {tokens.get('expires_in', 86400)} seconds)")
+        return True
+        
+    except OAuthTokenError as e:
+        print(f"\n❌ OAuth error: {e}")
+        return False
+    except KeyboardInterrupt:
+        print("\n\n⚠️  OAuth setup cancelled")
+        return False
+
 
 def test_oura_connection():
     """Test Oura API connection."""
     print("🔍 Testing Oura API connection...")
     
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
-    
     try:
         from oura_mcp.oura_client import OuraClient
-        client = OuraClient()
+        
+        # Try to create client
+        try:
+            client = OuraClient()
+        except ValueError as e:
+            print(f"❌ Cannot create client: {e}")
+            return False
+        
+        if not client.is_authenticated:
+            print("❌ No valid authentication available")
+            
+            # Check if OAuth needs authorization
+            if client.oauth_manager.is_configured and not client.oauth_manager.is_authorized():
+                print("   OAuth is configured but not authorized.")
+                response = input("   Would you like to complete OAuth authorization now? (y/n): ")
+                if response.lower() == 'y':
+                    if setup_oauth():
+                        # Retry with new auth
+                        client = OuraClient()
+                    else:
+                        return False
+                else:
+                    return False
         
         if client.test_connection():
-            print("✅ Oura API connection successful")
+            auth_method = "OAuth 2.0" if client.auth_method == "oauth" else "Personal Access Token"
+            print(f"✅ Oura API connection successful (using {auth_method})")
             return True
         else:
             print("❌ Oura API connection failed")
             return False
+            
     except Exception as e:
         print(f"❌ Error testing connection: {e}")
         return False
@@ -128,13 +233,42 @@ def main():
     if not install_dependencies():
         return
     
-    # Check Oura token
-    if not check_oura_token():
+    print()  # Blank line for readability
+    
+    # Check authentication configuration
+    auth_method, is_configured = check_auth_configuration()
+    
+    if not is_configured:
+        print("\n⚠️  Setup incomplete - please configure authentication first")
+        print("   See .env.example for configuration options")
         return
+    
+    print()  # Blank line for readability
+    
+    # For OAuth, check if authorization is needed
+    if auth_method == "oauth":
+        from oura_mcp.oauth_manager import OAuthManager
+        oauth = OAuthManager()
+        
+        if not oauth.is_authorized():
+            print("ℹ️  OAuth credentials found but authorization not complete")
+            response = input("   Would you like to complete OAuth authorization now? (y/n): ")
+            if response.lower() == 'y':
+                if not setup_oauth():
+                    print("\n⚠️  OAuth setup incomplete")
+                    print("   You can complete authorization later via Claude Desktop")
+                    print("   using the 'get_oauth_authorization_url' tool")
+            else:
+                print("   You can complete authorization later via Claude Desktop")
+    
+    print()  # Blank line for readability
     
     # Test connection
     if not test_oura_connection():
-        return
+        print("\n⚠️  Connection test failed, but setup will continue")
+        print("   You may need to verify your credentials")
+    
+    print()  # Blank line for readability
     
     # Update Claude config
     try:
@@ -156,6 +290,12 @@ def main():
     
     print("\n🎉 Setup complete!")
     print("   Restart Claude Desktop and you should see Oura tools available")
+    
+    if auth_method == "oauth":
+        print("\n💡 OAuth Tips:")
+        print("   - Tokens auto-refresh when expired")
+        print("   - Use 'get_oura_status' tool to check auth status")
+        print("   - Use 'revoke_oauth_tokens' tool to logout")
 
 if __name__ == "__main__":
     main() 

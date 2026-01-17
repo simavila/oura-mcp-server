@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""MCP server for Oura Ring data access on Claude Desktop."""
+"""MCP server for Oura Ring data access on Claude Desktop.
+
+Supports two authentication methods:
+1. Personal Access Token (PAT) - Set OURA_API_TOKEN in .env
+2. OAuth 2.0 - Set OURA_CLIENT_ID and OURA_CLIENT_SECRET in .env
+"""
 
 import asyncio
 import os
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 # Add the src directory to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
@@ -15,18 +20,47 @@ from mcp.server import NotificationOptions, Server
 import mcp.server.stdio
 
 from oura_mcp.oura_client import OuraClient
+from oura_mcp.oauth_manager import OAuthManager, OAuthTokenError
 
 server = Server("oura-mcp-server")
 
-# Global client instance
-oura_client = None
+# Global instances
+oura_client: Optional[OuraClient] = None
+oauth_manager: Optional[OAuthManager] = None
 
-def get_client():
-    """Get or create the Oura client."""
+
+def get_oauth_manager() -> OAuthManager:
+    """Get or create the OAuth manager."""
+    global oauth_manager
+    if oauth_manager is None:
+        oauth_manager = OAuthManager()
+    return oauth_manager
+
+
+def get_client() -> OuraClient:
+    """Get or create the Oura client.
+    
+    The client will use OAuth if configured and authorized,
+    otherwise falls back to Personal Access Token.
+    """
     global oura_client
     if oura_client is None:
-        oura_client = OuraClient()
+        try:
+            oura_client = OuraClient(oauth_manager=get_oauth_manager())
+        except ValueError:
+            # No auth configured yet, create client anyway for OAuth flow
+            oura_client = OuraClient.__new__(OuraClient)
+            oura_client._api_token = None
+            oura_client._oauth_manager = get_oauth_manager()
+            oura_client._prefer_oauth = True
+            oura_client._auth_method = None
     return oura_client
+
+
+def reset_client() -> None:
+    """Reset the client to pick up new authentication."""
+    global oura_client
+    oura_client = None
 
 def format_sleep_summary(sleep_data: List[Dict[str, Any]]) -> str:
     """Format sleep data into a readable summary."""
@@ -61,7 +95,43 @@ async def handle_list_tools() -> list[types.Tool]:
     return [
         types.Tool(
             name="get_oura_status",
-            description="Check if Oura token is configured and test connection",
+            description="Check Oura authentication status and test connection. Shows whether OAuth or Personal Access Token is being used.",
+            inputSchema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False
+            },
+        ),
+        types.Tool(
+            name="get_oauth_authorization_url",
+            description="Get the OAuth authorization URL for Oura. Use this to start the OAuth flow when OURA_CLIENT_ID and OURA_CLIENT_SECRET are configured.",
+            inputSchema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False
+            },
+        ),
+        types.Tool(
+            name="complete_oauth_authorization",
+            description="Complete OAuth authorization by providing the callback URL or authorization code from Oura.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "callback_url": {
+                        "type": "string",
+                        "description": "The full callback URL from Oura after authorization (e.g., http://localhost:8080/callback?code=...&state=...)"
+                    },
+                    "code": {
+                        "type": "string",
+                        "description": "The authorization code from the callback URL (alternative to providing full URL)"
+                    }
+                },
+                "additionalProperties": False
+            },
+        ),
+        types.Tool(
+            name="revoke_oauth_tokens",
+            description="Clear stored OAuth tokens. Use this to logout or reset OAuth authentication.",
             inputSchema={
                 "type": "object",
                 "properties": {},
@@ -134,25 +204,153 @@ async def handle_call_tool(name: str, arguments: dict | None) -> list[types.Text
         arguments = {}
 
     try:
+        # OAuth tools that don't require a fully authenticated client
+        if name == "get_oauth_authorization_url":
+            oauth = get_oauth_manager()
+            if not oauth.is_configured:
+                return [
+                    types.TextContent(
+                        type="text",
+                        text="❌ OAuth not configured.\n\n"
+                             "To use OAuth, set these environment variables in your .env file:\n"
+                             "- OURA_CLIENT_ID=your_client_id\n"
+                             "- OURA_CLIENT_SECRET=your_client_secret\n\n"
+                             "You can get these from the Oura Developer Portal:\n"
+                             "https://cloud.ouraring.com/oauth/applications"
+                    )
+                ]
+            
+            try:
+                auth_url = oauth.get_authorization_url()
+                return [
+                    types.TextContent(
+                        type="text",
+                        text=f"🔗 OAuth Authorization URL:\n\n{auth_url}\n\n"
+                             "Please open this URL in your browser and authorize the application.\n"
+                             "After authorization, you'll be redirected to a callback URL.\n"
+                             "Copy that full URL and use the 'complete_oauth_authorization' tool."
+                    )
+                ]
+            except OAuthTokenError as e:
+                return [
+                    types.TextContent(
+                        type="text",
+                        text=f"❌ Error generating authorization URL: {str(e)}"
+                    )
+                ]
+        
+        elif name == "complete_oauth_authorization":
+            oauth = get_oauth_manager()
+            if not oauth.is_configured:
+                return [
+                    types.TextContent(
+                        type="text",
+                        text="❌ OAuth not configured. Please set OURA_CLIENT_ID and OURA_CLIENT_SECRET first."
+                    )
+                ]
+            
+            callback_url = arguments.get("callback_url")
+            code = arguments.get("code")
+            
+            if not callback_url and not code:
+                return [
+                    types.TextContent(
+                        type="text",
+                        text="❌ Please provide either 'callback_url' (the full redirect URL) or 'code' (the authorization code)."
+                    )
+                ]
+            
+            try:
+                if callback_url:
+                    code, state = oauth.extract_code_from_url(callback_url)
+                    tokens = oauth.exchange_code_for_tokens(code, state)
+                else:
+                    tokens = oauth.exchange_code_for_tokens(code)
+                
+                # Reset client to pick up new auth
+                reset_client()
+                
+                return [
+                    types.TextContent(
+                        type="text",
+                        text="✅ OAuth authorization successful!\n\n"
+                             f"Access token obtained (expires in {tokens.get('expires_in', 86400)} seconds).\n"
+                             "You can now use all Oura data tools."
+                    )
+                ]
+            except OAuthTokenError as e:
+                return [
+                    types.TextContent(
+                        type="text",
+                        text=f"❌ Authorization failed: {str(e)}"
+                    )
+                ]
+        
+        elif name == "revoke_oauth_tokens":
+            oauth = get_oauth_manager()
+            oauth.clear_tokens()
+            reset_client()
+            return [
+                types.TextContent(
+                    type="text",
+                    text="✅ OAuth tokens cleared. You'll need to re-authorize to use OAuth again."
+                )
+            ]
+        
+        # Get client for remaining tools
         client = get_client()
         
         if name == "get_oura_status":
-            if client.test_connection():
-                return [
-                    types.TextContent(
-                        type="text",
-                        text="✅ Oura connection successful! Your API token is configured correctly."
-                    )
-                ]
+            status = client.get_auth_status() if client.is_authenticated else {
+                "authenticated": False,
+                "method": None,
+                "oauth_configured": get_oauth_manager().is_configured,
+                "oauth_authorized": False,
+                "pat_configured": False
+            }
+            
+            if client.is_authenticated and client.test_connection():
+                method_desc = (
+                    "OAuth 2.0" if status["method"] == "oauth"
+                    else "Personal Access Token"
+                )
+                text = f"✅ Oura connection successful!\n\n"
+                text += f"Authentication method: {method_desc}\n"
+                
+                if status["method"] == "oauth" and "token_age_seconds" in status:
+                    age_mins = status["token_age_seconds"] // 60
+                    text += f"Token age: {age_mins} minutes\n"
+                
+                return [types.TextContent(type="text", text=text)]
             else:
-                return [
-                    types.TextContent(
-                        type="text",
-                        text="❌ Could not connect to Oura. Please check your API token in the .env file."
-                    )
-                ]
+                text = "❌ Not connected to Oura.\n\n"
+                
+                if status["oauth_configured"]:
+                    if status["oauth_authorized"]:
+                        text += "OAuth is configured and authorized, but connection failed.\n"
+                        text += "Try using 'revoke_oauth_tokens' and re-authorizing.\n"
+                    else:
+                        text += "OAuth is configured but not authorized.\n"
+                        text += "Use 'get_oauth_authorization_url' to start authorization.\n"
+                elif status["pat_configured"]:
+                    text += "Personal Access Token is configured but connection failed.\n"
+                    text += "Please check your OURA_API_TOKEN in the .env file.\n"
+                else:
+                    text += "No authentication configured. Please either:\n"
+                    text += "1. Set OURA_API_TOKEN in .env for Personal Access Token auth, or\n"
+                    text += "2. Set OURA_CLIENT_ID and OURA_CLIENT_SECRET for OAuth\n"
+                
+                return [types.TextContent(type="text", text=text)]
         
         elif name == "get_sleep_data":
+            if not client.is_authenticated:
+                return [
+                    types.TextContent(
+                        type="text",
+                        text="❌ Not authenticated. Please configure authentication first using get_oura_status to see options."
+                    )
+                ]
+            
             start_date = arguments.get("start_date")
             end_date = arguments.get("end_date")
             
@@ -175,6 +373,14 @@ async def handle_call_tool(name: str, arguments: dict | None) -> list[types.Text
             ]
         
         elif name == "get_activity_data":
+            if not client.is_authenticated:
+                return [
+                    types.TextContent(
+                        type="text",
+                        text="❌ Not authenticated. Please configure authentication first using get_oura_status to see options."
+                    )
+                ]
+            
             start_date = arguments.get("start_date")
             end_date = arguments.get("end_date")
             
@@ -214,6 +420,14 @@ async def handle_call_tool(name: str, arguments: dict | None) -> list[types.Text
             ]
         
         elif name == "get_readiness_data":
+            if not client.is_authenticated:
+                return [
+                    types.TextContent(
+                        type="text",
+                        text="❌ Not authenticated. Please configure authentication first using get_oura_status to see options."
+                    )
+                ]
+            
             start_date = arguments.get("start_date")
             end_date = arguments.get("end_date")
             
